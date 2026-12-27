@@ -196,4 +196,22 @@ mod tests {
         let ws = store.load_workspace().unwrap();
         assert!(ws.note(note.id).is_err());
     }
+
+    #[test]
+    fn malformed_note_timestamp_is_reported_instead_of_replaced_with_now() {
+        let store = Store::open_in_memory().unwrap();
+        let note = Note::new("Malformed", None);
+        store
+            .with_raw_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO notes (id, title, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![note.id.to_string(), note.title, "invalid", "invalid"],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(store.load_workspace().is_err());
+    }
 }

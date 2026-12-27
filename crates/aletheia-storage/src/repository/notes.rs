@@ -9,10 +9,16 @@ fn row_to_note(row: &Row) -> rusqlite::Result<Note> {
     let notebook_id: Option<String> = row.get("notebook_id")?;
     let created_at: String = row.get("created_at")?;
     let updated_at: String = row.get("updated_at")?;
-    let parse_ts = |s: &str| -> DateTime<Utc> {
+    let parse_ts = |s: &str, column| -> rusqlite::Result<DateTime<Utc>> {
         DateTime::parse_from_rfc3339(s)
             .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now())
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
     };
     Ok(Note {
         id: id.parse().map_err(|_| {
@@ -26,8 +32,8 @@ fn row_to_note(row: &Row) -> rusqlite::Result<Note> {
         tags: BTreeSet::new(), // filled in by attach_tags
         pinned: row.get::<_, i64>("pinned")? != 0,
         favorite: row.get::<_, i64>("favorite")? != 0,
-        created_at: parse_ts(&created_at),
-        updated_at: parse_ts(&updated_at),
+        created_at: parse_ts(&created_at, 6)?,
+        updated_at: parse_ts(&updated_at, 7)?,
         manual_order: row.get("manual_order")?,
     })
 }

@@ -174,6 +174,7 @@ impl Workspace {
             return Err(CoreError::NotebookSelfParent(id));
         }
         if let Some(new_parent_id) = new_parent {
+            self.notebook(new_parent_id)?;
             let mut cursor = Some(new_parent_id);
             while let Some(current) = cursor {
                 if current == id {
@@ -300,6 +301,17 @@ mod tests {
         let (mut ws, root, ..) = ws_with_tree();
         let err = ws.set_notebook_parent(root, Some(root)).unwrap_err();
         assert!(matches!(err, CoreError::NotebookSelfParent(_)));
+    }
+
+    #[test]
+    fn set_notebook_parent_rejects_missing_parent_without_changing_parent() {
+        let (mut ws, _root, geography, physical) = ws_with_tree();
+        let missing = NotebookId::new();
+
+        let err = ws.set_notebook_parent(physical, Some(missing)).unwrap_err();
+
+        assert!(matches!(err, CoreError::NotebookNotFound(id) if id == missing));
+        assert_eq!(ws.notebook(physical).unwrap().parent_id, Some(geography));
     }
 
     #[test]
