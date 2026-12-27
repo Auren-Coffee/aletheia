@@ -241,12 +241,23 @@ impl Vault {
         let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
         let key = derive_key(new_passphrase.as_bytes(), &salt, M_KIB, T_COST, P_COST)?;
-        self.key = key;
-        self.salt = salt;
+
+        let old_key = std::mem::replace(&mut self.key, key);
+        let old_salt = Zeroizing::new(std::mem::replace(&mut self.salt, salt));
+        let (old_m_kib, old_t_cost, old_p_cost) = (self.m_kib, self.t_cost, self.p_cost);
         self.m_kib = M_KIB;
         self.t_cost = T_COST;
         self.p_cost = P_COST;
-        self.save()
+
+        if let Err(error) = self.save() {
+            self.key = old_key;
+            self.salt = *old_salt;
+            self.m_kib = old_m_kib;
+            self.t_cost = old_t_cost;
+            self.p_cost = old_p_cost;
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -325,5 +336,24 @@ mod tests {
         raw[last] ^= 1;
         std::fs::write(&path, &raw).unwrap();
         assert!(Vault::unlock(&path, "correct horse battery").is_err());
+    }
+
+    #[test]
+    fn failed_passphrase_change_keeps_the_original_key_and_file_valid() {
+        let path = temp("change-failure");
+        let mut vault = Vault::create(&path, "correct horse battery").unwrap();
+        let blocked_path = path.with_file_name("blocked");
+        std::fs::create_dir(&blocked_path).unwrap();
+        vault.path = blocked_path.clone();
+
+        assert!(vault.change_passphrase("a new secure passphrase").is_err());
+
+        vault.path = path.clone();
+        vault.save().unwrap();
+        assert!(Vault::unlock(&path, "correct horse battery").is_ok());
+        assert!(matches!(
+            Vault::unlock(&path, "a new secure passphrase"),
+            Err(VaultError::Denied)
+        ));
     }
 }
