@@ -45,7 +45,7 @@ const T_COST: u32 = 3;
 const P_COST: u32 = 1;
 const PAD_TO: usize = 4096;
 
-/// Minimum passphrase length accepted when *creating* a vault.
+/// Minimum passphrase length accepted when creating or changing a vault's passphrase.
 pub const MIN_PASSPHRASE_CHARS: usize = 10;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +68,7 @@ pub enum VaultError {
     /// Wrong passphrase *or* a damaged file (indistinguishable by design).
     Denied,
     Corrupt(&'static str),
+    WeakPassphrase,
     Crypto,
 }
 
@@ -77,6 +78,10 @@ impl fmt::Display for VaultError {
             VaultError::Io(e) => write!(f, "Could not access the vault file: {e}"),
             VaultError::Denied => write!(f, "Wrong passphrase, or the vault is damaged."),
             VaultError::Corrupt(why) => write!(f, "Vault file is not valid ({why})."),
+            VaultError::WeakPassphrase => write!(
+                f,
+                "Passphrase must contain at least {MIN_PASSPHRASE_CHARS} characters."
+            ),
             VaultError::Crypto => write!(f, "Encryption failed."),
         }
     }
@@ -125,6 +130,9 @@ fn derive_key(
 impl Vault {
     /// Create a brand-new, empty vault and write it to `path`.
     pub fn create(path: &Path, passphrase: &str) -> Result<Vault, VaultError> {
+        if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+            return Err(VaultError::WeakPassphrase);
+        }
         let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
         let key = derive_key(passphrase.as_bytes(), &salt, M_KIB, T_COST, P_COST)?;
@@ -238,6 +246,9 @@ impl Vault {
 
     /// Re-key with a new passphrase (new salt, fresh KDF parameters).
     pub fn change_passphrase(&mut self, new_passphrase: &str) -> Result<(), VaultError> {
+        if new_passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+            return Err(VaultError::WeakPassphrase);
+        }
         let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
         let key = derive_key(new_passphrase.as_bytes(), &salt, M_KIB, T_COST, P_COST)?;
@@ -336,6 +347,23 @@ mod tests {
         raw[last] ^= 1;
         std::fs::write(&path, &raw).unwrap();
         assert!(Vault::unlock(&path, "correct horse battery").is_err());
+    }
+
+    #[test]
+    fn crypto_api_rejects_short_passphrases() {
+        let path = temp("short-passphrase");
+        assert!(matches!(
+            Vault::create(&path, "short"),
+            Err(VaultError::WeakPassphrase)
+        ));
+        assert!(!path.exists());
+
+        let mut vault = Vault::create(&path, "correct horse battery").unwrap();
+        assert!(matches!(
+            vault.change_passphrase("short"),
+            Err(VaultError::WeakPassphrase)
+        ));
+        assert!(Vault::unlock(&path, "correct horse battery").is_ok());
     }
 
     #[test]
