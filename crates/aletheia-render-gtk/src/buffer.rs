@@ -135,8 +135,11 @@ struct BlockStart {
 enum Goal {
     /// Restore this vertical scroll value.
     Px(f64),
-    /// Scroll so this top-level block is at the top of the view.
-    Block(usize),
+    /// Scroll so this top-level block sits at vertical fraction `align` of
+    /// the view (0.0 = top, 1.0 = bottom) — `align` lets a caret that was
+    /// partway down the screen in the other mode land at roughly the same
+    /// screen height here, instead of always snapping to the top.
+    Block(usize, f64),
 }
 
 #[derive(Clone, Copy)]
@@ -199,7 +202,7 @@ impl MarkdownBuffer {
 
     /// Re-render from `source`, keeping the current scroll position.
     pub fn render(&self, source: &str) {
-        self.core.render_impl(source, None, false);
+        self.core.render_impl(source, None, None, 0.0, false);
     }
 
     /// Like [`render`](Self::render), but show the region at `top_fraction`
@@ -207,13 +210,35 @@ impl MarkdownBuffer {
     /// used to land on what the reader was looking at in the other mode.
     /// `None` keeps the current scroll position.
     pub fn render_at(&self, source: &str, top_fraction: Option<f64>) {
-        self.core.render_impl(source, top_fraction, false);
+        self.core.render_impl(source, top_fraction, None, 0.0, false);
     }
 
     /// Render a *different document* (another note): previous state is
     /// discarded and the view starts at the top, or at `top_fraction`.
     pub fn render_new(&self, source: &str, top_fraction: Option<f64>) {
-        self.core.render_impl(source, top_fraction, true);
+        self.core.render_impl(source, top_fraction, None, 0.0, true);
+    }
+
+    /// Like [`render_at`](Self::render_at), but land on the block whose text
+    /// contains `needle` — stripped of formatting, from the line the reader
+    /// was at in the other mode — when one does, so that line ends up on
+    /// screen here too even when the Markdown source and its rendered form
+    /// are very different lengths (tables, code fences, headings).
+    /// `top_fraction` is the fallback used when `needle` is `None` or
+    /// matches nothing. `align` (0.0 = top, 1.0 = bottom) places the
+    /// matched block at that vertical fraction of the view — pass the
+    /// reader's on-screen position (e.g. where their caret was) so it
+    /// lands at roughly the same height here, or `0.0` to pin it to the
+    /// top when there was no particular on-screen position to preserve.
+    pub fn render_at_needle(
+        &self,
+        source: &str,
+        needle: Option<&str>,
+        top_fraction: Option<f64>,
+        align: f64,
+    ) {
+        self.core
+            .render_impl(source, top_fraction, needle, align, false);
     }
 
     /// `f` runs when a background render job finishes (not for renders that
@@ -356,7 +381,14 @@ impl Core {
     /// Entry point behind every public `render*`. See the module docs for
     /// the strategy; in short: skip if unchanged, reuse the identical block
     /// prefix, render one screenful now, pump the rest in the background.
-    fn render_impl(self: &Rc<Self>, source: &str, hint: Option<f64>, fresh: bool) {
+    fn render_impl(
+        self: &Rc<Self>,
+        source: &str,
+        hint: Option<f64>,
+        needle: Option<&str>,
+        align: f64,
+        fresh: bool,
+    ) {
         // A new request always supersedes whatever was running.
         let gen = self.gen.get().wrapping_add(1);
         self.gen.set(gen);
@@ -370,7 +402,8 @@ impl Core {
             let hint = if fresh { hint.or(Some(0.0)) } else { hint };
             if let Some(f) = hint {
                 let blocks = self.cur_blocks.borrow().clone();
-                self.set_goal(Some(Goal::Block(block_at_fraction(&blocks, f))));
+                let target = block_at_needle(&blocks, needle, f).unwrap_or_else(|| block_at_fraction(&blocks, f));
+                self.set_goal(Some(Goal::Block(target, align)));
                 self.apply_goal();
             }
             if !self.is_done() || self.goal.get().is_some() {
@@ -397,7 +430,10 @@ impl Core {
         self.has_doc.set(true);
 
         let goal = match hint {
-            Some(f) => Some(Goal::Block(block_at_fraction(&blocks, f))),
+            Some(f) => Some(Goal::Block(
+                block_at_needle(&blocks, needle, f).unwrap_or_else(|| block_at_fraction(&blocks, f)),
+                align,
+            )),
             None => scroll.map(Goal::Px),
         };
         self.set_goal(goal);
@@ -405,7 +441,7 @@ impl Core {
         // Viewport first: one screenful (or the time cap, whichever is first).
         // When we must reach a deep block anyway, don't bother sizing to the
         // screen — just spend the time cap and let urgent slices continue.
-        let target = if matches!(goal, Some(Goal::Block(i)) if i > 0) {
+        let target = if matches!(goal, Some(Goal::Block(i, _)) if i > 0) {
             0
         } else {
             self.viewport_weight()
@@ -418,7 +454,7 @@ impl Core {
             self.reveal();
             return;
         }
-        if matches!(self.goal.get(), Some(Goal::Block(i)) if i > 0) {
+        if matches!(self.goal.get(), Some(Goal::Block(i, _)) if i > 0) {
             // The jump to the target region is still pending: hide the view
             // so the reader never sees the top of the note flash by.
             if let Some(v) = self.view.borrow().as_ref() {
@@ -626,12 +662,12 @@ impl Core {
             return; // not laid out yet; the next pump retries
         }
         match goal {
-            Goal::Block(i) => {
+            Goal::Block(i, align) => {
                 if self.done.get() > i {
                     let off = self.starts.borrow().get(i).map(|s| s.offset);
                     if let Some(off) = off {
                         let mut it = self.buffer.iter_at_offset(off);
-                        view.scroll_to_iter(&mut it, 0.0, true, 0.0, 0.0);
+                        view.scroll_to_iter(&mut it, 0.0, true, 0.0, align);
                     }
                     self.set_goal(None);
                     self.reveal();
@@ -1736,6 +1772,73 @@ fn inline_chars(inlines: &[Inline]) -> usize {
             Inline::LineBreak => 40,
         })
         .sum()
+}
+
+/// Formatting-stripped text of a block, flattened to one string — for
+/// matching against a line of raw Markdown source (see `block_at_needle`),
+/// not for display.
+fn block_plain_text(block: &Block) -> String {
+    fn row(cells: &[Vec<Inline>]) -> String {
+        cells
+            .iter()
+            .map(|c| plain_text(c))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    match block {
+        Block::Heading { inline, .. } => plain_text(inline),
+        Block::Paragraph(inline) => plain_text(inline),
+        Block::BlockQuote(inner) => inner
+            .iter()
+            .map(block_plain_text)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Block::List { items, .. } => items
+            .iter()
+            .map(|it| {
+                it.blocks
+                    .iter()
+                    .map(block_plain_text)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Block::CodeBlock { code, .. } => code.clone(),
+        Block::ThematicBreak => String::new(),
+        Block::Table { header, rows, .. } => {
+            let mut s = row(header);
+            for r in rows {
+                s.push(' ');
+                s.push_str(&row(r));
+            }
+            s
+        }
+        Block::HtmlBlock(raw) => raw.clone(),
+    }
+}
+
+/// Index of the block whose text contains `needle` (case-insensitive,
+/// already lower-cased and stripped of Markdown punctuation by the
+/// caller), among several matches the one closest to where `fraction`
+/// would naively land. `None` if `needle` is `None`/empty or matches no
+/// block — the caller then falls back to `block_at_fraction`.
+fn block_at_needle(blocks: &[Block], needle: Option<&str>, fraction: f64) -> Option<usize> {
+    let needle = needle?.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let estimate = block_at_fraction(blocks, fraction);
+    let mut best: Option<(usize, usize)> = None; // (distance, index)
+    for (i, b) in blocks.iter().enumerate() {
+        if block_plain_text(b).to_lowercase().contains(needle) {
+            let d = i.abs_diff(estimate);
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, i));
+            }
+        }
+    }
+    best.map(|(_, i)| i)
 }
 
 /// Index of the top-level block that contains the point `f` (0.0..=1.0) of

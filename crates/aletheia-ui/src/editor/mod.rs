@@ -1074,14 +1074,32 @@ impl EditorPane {
                     inner.preview_moved.set(false);
                     inner.preview.render_new(&text, None);
                 } else {
-                    // Anchor on the caret when it is on screen, so reading
-                    // lands where you were typing; else on the top line.
-                    let hint = self
-                        .source_caret_fraction()
-                        .or_else(|| self.source_top_fraction());
+                    // Anchor on the caret, kept at the same height on
+                    // screen, when it's visible — so reading lands where
+                    // you were typing, at roughly the same spot on screen,
+                    // not just somewhere in the right block; else the top
+                    // of whatever is visible, pinned to the top. Matched by
+                    // its words (see `line_needle`/`render_at_needle`),
+                    // since a raw-fraction guess can land in a completely
+                    // different block once tables, code fences and headings
+                    // change the source's length out of proportion with how
+                    // tall they render.
+                    let view = &inner.source_view;
+                    let (anchor_iter, align) = match caret_in_view(view) {
+                        Some((iter, frac)) => (Some(iter), frac),
+                        None => {
+                            let rect = view.visible_rect();
+                            (view.iter_at_location(rect.x(), rect.y()), 0.0)
+                        }
+                    };
+                    let hint = self.source_top_fraction();
+                    let needle =
+                        anchor_iter.map(|iter| line_needle(&inner.source_buffer, iter, true));
                     inner.last_view_hint.set(hint);
                     inner.preview_moved.set(false);
-                    inner.preview.render_at(&text, hint);
+                    inner
+                        .preview
+                        .render_at_needle(&text, needle.as_deref(), hint, align);
                 }
                 inner.stack.set_visible_child_name("preview");
                 inner.find_bar.set_target(
@@ -1116,96 +1134,64 @@ impl EditorPane {
         Self::top_fraction(&self.inner.source_view)
     }
 
-    /// Fraction of the way through the source at which the caret sits, but
-    /// only if the caret line is currently visible in the editor.
-    fn source_caret_fraction(&self) -> Option<f64> {
-        let view = &self.inner.source_view;
-        if !view.is_mapped() {
-            return None;
-        }
-        let buf = view.buffer();
-        let total = buf.char_count();
-        if total <= 0 {
-            return None;
-        }
-        let iter = buf.iter_at_mark(&buf.get_insert());
-        let loc = view.iter_location(&iter);
-        let vis = view.visible_rect();
-        if vis.height() <= 1 || loc.y() < vis.y() || loc.y() + loc.height() > vis.y() + vis.height()
-        {
-            return None;
-        }
-        Some((iter.offset() as f64 / total as f64).clamp(0.0, 1.0))
-    }
-
-    /// Coming back from the preview. If the reader did not scroll it, nothing
-    /// moves: the caret and the editor's scroll position are exactly as they
-    /// were. If they did, put the caret on the source line that holds the
-    /// text at the top of the preview (matched by its words, which survives
-    /// the preview being a different length than the Markdown), falling back
-    /// to the proportional position.
+    /// Coming back from the preview. If the reader did not scroll or click
+    /// it, nothing moves: the caret and the editor's scroll position are
+    /// exactly as they were. If they did, find the source line that holds
+    /// the text at the reader's anchor point in the preview — their caret's
+    /// own line, kept at the same height on screen, if it's visible; else
+    /// the top of whatever is visible, pinned to the top — matched by its
+    /// words, which survives the preview being a different length than the
+    /// Markdown, falling back to the proportional position. This is the
+    /// mirror image of what the `Preview` arm of `apply_view_mode` does
+    /// going the other way.
     fn sync_source_to_preview(&self) {
         let inner = &self.inner;
         if inner.fresh_preview.get() || !inner.preview_moved.get() {
             return;
         }
-        let Some(now) = Self::top_fraction(&inner.preview_view) else {
+        let view = &inner.preview_view;
+        let (anchor_iter, align) = match caret_in_view(view) {
+            Some((iter, frac)) => (iter, frac),
+            None => {
+                let rect = view.visible_rect();
+                let Some(iter) = view.iter_at_location(rect.x(), rect.y()) else {
+                    return;
+                };
+                (iter, 0.0)
+            }
+        };
+        let Some(now) = Self::top_fraction(view) else {
             return;
         };
+        let needle = line_needle(&view.buffer(), anchor_iter, false);
         let buf = &inner.source_buffer;
         let estimate = (now * buf.char_count() as f64) as i32;
-        let offset = self.anchor_in_source(estimate).unwrap_or(estimate);
+        let offset = Self::find_line_offset(buf, &needle, estimate).unwrap_or(estimate);
         let mut iter = buf.iter_at_offset(offset);
         iter.set_line_offset(0);
         buf.place_cursor(&iter);
         inner
             .source_view
-            .scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.1);
+            .scroll_to_iter(&mut iter, 0.0, true, 0.0, align);
         inner.last_view_hint.set(Some(now));
         inner.preview_moved.set(false);
     }
 
-    /// Char offset of the source line whose text matches the first
-    /// non-trivial line visible at the top of the preview; among several
-    /// matches the one closest to `estimate`.
-    fn anchor_in_source(&self, estimate: i32) -> Option<i32> {
-        let inner = &self.inner;
-        let view = &inner.preview_view;
-        let rect = view.visible_rect();
-        let mut line_iter = view.iter_at_location(rect.x(), rect.y())?;
-        let pbuf = view.buffer();
-        let mut needle = String::new();
-        for _ in 0..40 {
-            let mut start = line_iter;
-            start.set_line_offset(0);
-            let mut end = start;
-            if !end.ends_line() {
-                end.forward_to_line_end();
-            }
-            let t = pbuf.text(&start, &end, false);
-            let t = t.trim();
-            if t.chars().filter(|c| c.is_alphanumeric()).count() >= 4 {
-                needle = t.to_lowercase();
-                break;
-            }
-            if !line_iter.forward_line() {
-                break;
-            }
-        }
+    /// Char offset of the line in `buf` whose text contains `needle`
+    /// (already lower-cased and stripped of Markdown punctuation); among
+    /// several matches the one closest to `estimate`. `None` if `needle` is
+    /// empty or matches nothing.
+    fn find_line_offset(buf: &gtk::TextBuffer, needle: &str, estimate: i32) -> Option<i32> {
         if needle.is_empty() {
             return None;
         }
-        let sbuf = &inner.source_buffer;
-        let text = sbuf.text(&sbuf.start_iter(), &sbuf.end_iter(), false);
+        let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
         let mut best: Option<(i32, i32)> = None; // (distance, line start offset)
         let mut offset = 0i32;
         for line in text.split('\n') {
             let len = line.chars().count() as i32;
-            let plain: String = line
-                .chars()
-                .filter(|c| !matches!(c, '#' | '*' | '_' | '`' | '>' | '~' | '=' | '^'))
-                .collect();
-            if plain.trim().to_lowercase().contains(&needle) {
+            let plain = strip_markdown_punct(line);
+            if plain.trim().to_lowercase().contains(needle) {
                 let d = (offset - estimate).abs();
                 if best.map_or(true, |(bd, _)| d < bd) {
                     best = Some((d, offset));
@@ -1641,6 +1627,7 @@ impl EditorPane {
         {
             let href_at = href_at.clone();
             let view = view.clone();
+            let flag = self.inner.preview_moved.clone();
             click.connect_released(move |_, _, x, y| {
                 // Finishing a drag-select over a link is not a click.
                 if view.buffer().has_selection() {
@@ -1648,7 +1635,13 @@ impl EditorPane {
                 }
                 if let Some(href) = href_at(x, y) {
                     open_link(&href);
+                    return;
                 }
+                // Clicking just places the caret to mark a reading spot —
+                // that counts as "moving" just as much as scrolling does, so
+                // switching back to the source lands there instead of
+                // wherever the view happened to be left before.
+                flag.set(true);
             });
         }
         view.add_controller(click);
@@ -1667,6 +1660,71 @@ impl EditorPane {
         }
         view.add_controller(motion);
     }
+}
+
+/// The buffer's caret, as a (line iter, on-screen y-fraction) pair, if the
+/// caret currently sits somewhere visible in `view` — i.e. the reader
+/// clicked or typed there, rather than it merely being wherever the view
+/// was last left. The fraction (0.0 = top of the view, 1.0 = bottom) is
+/// where the caret currently sits on screen, so a mode switch can land it
+/// at roughly the same height instead of always snapping to the top.
+fn caret_in_view(view: &gtk::TextView) -> Option<(gtk::TextIter, f64)> {
+    if !view.is_mapped() {
+        return None;
+    }
+    let buf = view.buffer();
+    let iter = buf.iter_at_mark(&buf.get_insert());
+    let loc = view.iter_location(&iter);
+    let vis = view.visible_rect();
+    if vis.height() <= 1 || loc.y() < vis.y() || loc.y() + loc.height() > vis.y() + vis.height() {
+        return None;
+    }
+    let fraction = ((loc.y() - vis.y()) as f64 / vis.height() as f64).clamp(0.0, 1.0);
+    Some((iter, fraction))
+}
+
+/// Lowercased, trimmed text of the first line from `line_iter` (inclusive)
+/// with at least 4 alphanumeric characters, scanning forward up to 40
+/// lines (skipping blank/trivial lines such as a lone list bullet or table
+/// rule); empty if none is found. Used to re-find "the same spot" across a
+/// Source/Preview switch, where the two forms can disagree wildly on line
+/// count and even which text is a single line. When `strip` is set, the
+/// handful of Markdown punctuation marks that separate the raw source from
+/// its rendered reading are removed first, so a source line can be matched
+/// against already-plain rendered text (or vice versa).
+fn line_needle(buf: &gtk::TextBuffer, mut line_iter: gtk::TextIter, strip: bool) -> String {
+    for _ in 0..40 {
+        let mut start = line_iter;
+        start.set_line_offset(0);
+        let mut end = start;
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        let raw = buf.text(&start, &end, false);
+        let candidate = if strip {
+            strip_markdown_punct(&raw)
+        } else {
+            raw.to_string()
+        };
+        let t = candidate.trim();
+        if t.chars().filter(|c| c.is_alphanumeric()).count() >= 4 {
+            return t.to_lowercase();
+        }
+        if !line_iter.forward_line() {
+            break;
+        }
+    }
+    String::new()
+}
+
+/// Strip the handful of Markdown punctuation marks that separate "looks
+/// the same in the raw source" from "reads the same once rendered" (list
+/// bullets, emphasis, headings, table pipes, …), so a source line can be
+/// matched against plain rendered text.
+fn strip_markdown_punct(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '#' | '*' | '_' | '`' | '>' | '~' | '=' | '^' | '|'))
+        .collect()
 }
 
 /// Open `href` with the desktop's default handler — only for schemes that
