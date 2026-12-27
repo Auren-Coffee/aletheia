@@ -210,7 +210,8 @@ impl MarkdownBuffer {
     /// used to land on what the reader was looking at in the other mode.
     /// `None` keeps the current scroll position.
     pub fn render_at(&self, source: &str, top_fraction: Option<f64>) {
-        self.core.render_impl(source, top_fraction, None, 0.0, false);
+        self.core
+            .render_impl(source, top_fraction, None, 0.0, false);
     }
 
     /// Render a *different document* (another note): previous state is
@@ -402,7 +403,8 @@ impl Core {
             let hint = if fresh { hint.or(Some(0.0)) } else { hint };
             if let Some(f) = hint {
                 let blocks = self.cur_blocks.borrow().clone();
-                let target = block_at_needle(&blocks, needle, f).unwrap_or_else(|| block_at_fraction(&blocks, f));
+                let target = block_at_needle(&blocks, needle, f)
+                    .unwrap_or_else(|| block_at_fraction(&blocks, f));
                 self.set_goal(Some(Goal::Block(target, align)));
                 self.apply_goal();
             }
@@ -431,7 +433,8 @@ impl Core {
 
         let goal = match hint {
             Some(f) => Some(Goal::Block(
-                block_at_needle(&blocks, needle, f).unwrap_or_else(|| block_at_fraction(&blocks, f)),
+                block_at_needle(&blocks, needle, f)
+                    .unwrap_or_else(|| block_at_fraction(&blocks, f)),
                 align,
             )),
             None => scroll.map(Goal::Px),
